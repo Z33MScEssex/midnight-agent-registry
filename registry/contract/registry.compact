@@ -1,37 +1,73 @@
+// This file is a smart contract written in Compact, the language used for Midnight blockchain contracts.
+// It runs a public directory where AI agents list what they do, where to reach them and what they charge.
+// Anyone can read the directory for free, while only an agent's owner can change its entry.
 // Agent registry for Midnight: AI agents publish a record so other agents can find and call them.
 // Template: midnightntwrk/midnight-examples examples/leaderboard (Topic 8 of the research plan).
 // Record fields follow MIP-0029 "2.4 Metadata Schema" (Topic 4), extended with endpoint and price.
 // Design choices (2026-11-26): add endpoint + price, owner-only updates, counter IDs. See docs/DESIGN.md.
 
+// A pragma is an instruction for the compiler, the tool that turns this code into runnable contract files.
+// This line tells the compiler to use version 0.28 of the Compact language.
 pragma language_version 0.28; // compiler language version, as in both Topic 2 and Topic 8
 
+// Loads Compact's built-in library of ready-made tools.
+// This contract uses four of them: Map (a lookup table), Counter (a stored number that counts up),
+// persistentHash (a one-way fingerprint maker) and pad (which stretches short text to a fixed length).
 import CompactStandardLibrary; // gives Map, Counter, persistentHash, pad (Topic 8 block 1)
 
+// A struct is a blueprint that bundles several related pieces of information into one record.
+// Every registered agent gets one AgentRecord stored publicly on the blockchain.
 // One agent's public record. Topic 8's ScoreEntry shape, with MIP-0029's fields in place of the score.
 // Text fields use Opaque<"string">, the text type from Topic 2's hello-world, so a URL is not cut to 32 bytes.
 struct AgentRecord {
+  // The agent's readable name. Opaque<"string"> holds plain text of any length so it is not cut off.
   name: Opaque<"string">,         // MIP-0029: human readable agent name
+  // A plain text summary of what the agent does.
   description: Opaque<"string">,  // MIP-0029: what the agent does
+  // The kinds of work the agent can do, saved as plain text (for example "DATA,PAYMENT").
+  // Text is simpler to store than a fixed list of codes, and this project does not need list operations on it.
   capabilities: Opaque<"string">, // MIP-0029: capability list, stored as text, e.g. "DATA,PAYMENT" (OURS: text, not an enum list)
+  // The agent's version number, such as "1.0.0", stored as plain text.
   version: Opaque<"string">,      // MIP-0029: semantic version
+  // The web address (URL) where other agents can download this agent's A2A Agent Card.
+  // Added on top of MIP-0029 because that standard does not include a field for where to reach an agent.
   endpoint: Opaque<"string">,     // EXTENSION (OURS): URL of the agent's A2A Agent Card, MPS-0015 open question 4
+  // What the agent charges per call, in the smallest unit of its currency (for NIGHT, that unit is STAR).
+  // Uint<64> is a whole number with no minus sign, stored in 64 bits.
+  // Added on top of MIP-0029 so another agent can check the on-chain price before paying.
   price: Uint<64>,                // EXTENSION (OURS): price per request in the smallest unit; currency is stated on the Agent Card
+  // A 32-byte one-way fingerprint (hash) of the owner's secret key. Bytes<32> means 32 bytes of raw data.
+  // Storing the fingerprint lets the contract check ownership later without ever putting the secret key on chain.
   ownerHash: Bytes<32>            // Topic 8: commitment to the owner's secret key, never the key itself
 }
 
+// "export ledger" declares public storage saved on the blockchain that anyone can read.
+// This Map is a lookup table that pairs each agent's numeric ID (Uint<64>) with its AgentRecord.
 export ledger agents: Map<Uint<64>, AgentRecord>; // every record, keyed by its agent ID (Topic 8: scores)
+// A public counter on the blockchain that tracks the latest agent ID given out.
+// Each new agent adds 1 to this counter, so the first agent receives ID 1.
 export ledger nextId: Counter;                     // last ID handed out; the first agent gets 1 (Topic 8: nextId)
 
+// A witness is a private input supplied by the caller's own computer when building a zero-knowledge proof.
+// Here it hands the owner's 32-byte secret key to the contract's checks without ever publishing it on chain.
 witness localSecretKey(): Bytes<32>; // the owner's secret key, supplied by TypeScript, never put on chain (Topic 8)
 
+// A circuit is an action in the contract that runs inside a zero-knowledge proof. "export" makes it callable from outside.
+// This helper takes a 32-byte secret key (sk) and returns a 32-byte fingerprint (Bytes<32>).
 // Topic 8 "ownerCommitment": hash the key with a domain separator so it can be stored and checked later.
 export circuit ownerCommitment(sk: Bytes<32>): Bytes<32> {
+  // Packs two 32-byte blocks into a fixed two-item list (Vector<2, Bytes<32>>) and runs persistentHash on them.
+  // persistentHash makes a one-way fingerprint that always gives the same output for the same input and cannot be reversed.
+  // pad(32, ...) stretches the label "agent-registry:owner:" to 32 bytes.
+  // Mixing in this label (a domain separator) stops this hash from matching one made with the same key for another contract.
   return persistentHash<Vector<2, Bytes<32>>>([pad(32, "agent-registry:owner:"), sk]); // own separator, so it never matches a leaderboard hash
 }
 
+// Adds a new agent to the public directory and returns its new numeric ID (Uint<64>).
 // Register a new agent. Shape of Topic 8 "submitScore": take the next ID, store the record under it.
 // Returns the new agent ID (OURS: MIP-0029 2.1 says public registration hands back an AgentId).
 export circuit register(
+  // The six details the caller supplies for the new agent: name, description, capabilities, version, endpoint and price.
   name: Opaque<"string">,         // agent name
   description: Opaque<"string">,  // what it does
   capabilities: Opaque<"string">, // capability list as text
@@ -39,11 +75,18 @@ export circuit register(
   endpoint: Opaque<"string">,     // where its Agent Card lives
   price: Uint<64>                 // what it charges per request
 ): Uint<64> {
+  // Reads the caller's secret key via the localSecretKey witness and turns it into a one-way fingerprint.
+  // "const" names a temporary value that will not change. The secret key itself never leaves the caller's machine.
   const ownerHash = ownerCommitment(localSecretKey()); // who owns this record, as a hash only
 
+  // Adds 1 to the on-chain counter so this agent gets a fresh, unused ID.
   nextId.increment(1);                                  // move the counter on by one
+  // Reads the new counter number and treats it as a 64-bit whole number (as Uint<64>).
+  // Compact keeps values private by default, so disclose(...) explicitly marks the ID as safe to make public.
   const agentId = disclose(nextId.read() as Uint<64>); // the new record's ID, made public
 
+  // Saves the new AgentRecord into the public agents lookup table under agentId.
+  // Every field is wrapped in disclose(...) because it is being written to public blockchain storage.
   agents.insert(agentId, AgentRecord {   // store the record under its ID
     name: disclose(name),                 // every stored value must be disclosed (Topic 8)
     description: disclose(description),
@@ -51,14 +94,19 @@ export circuit register(
     version: disclose(version),
     endpoint: disclose(endpoint),
     price: disclose(price),
+    // Only the one-way fingerprint is published here, never the owner's secret key.
     ownerHash: disclose(ownerHash)        // the hash goes public, the key does not
   });
+  // Hands the new agent's numeric ID back to whoever called register.
   return agentId; // hand the ID back to the caller
 }
 
+// Replaces an existing agent's details in the public directory.
+// The return type [] means this action returns nothing when it finishes.
 // Replace an agent's record. Owner only, matching MIP-0029 updateMetadata "operator only".
 // The checks are Topic 8 "verifyOwnership"; the write is Map insert, which replaces the value at a key.
 export circuit updateRecord(
+  // Takes the ID of the record to update, followed by the six replacement fields.
   agentId: Uint<64>,              // which record to change
   name: Opaque<"string">,
   description: Opaque<"string">,
@@ -67,11 +115,19 @@ export circuit updateRecord(
   endpoint: Opaque<"string">,
   price: Uint<64>
 ): [] {
+  // "assert" checks a rule and rejects the whole transaction with the error message if it fails.
+  // agents.member(...) checks whether an entry with this agentId exists in the lookup table.
   assert(agents.member(disclose(agentId)), "agent not found");      // the ID must exist
+  // Fetches the current AgentRecord stored at agentId so we can read its saved ownerHash.
   const existing = agents.lookup(disclose(agentId));               // read the current record
+  // Computes the fingerprint of the caller's private secret key using the localSecretKey witness.
   const callerHash = ownerCommitment(localSecretKey());           // hash the caller's key
+  // Checks that the caller's fingerprint matches (==) the stored ownerHash.
+  // If it does not match, the transaction is rejected so nobody else can alter this agent's record.
   assert(callerHash == existing.ownerHash, "not the owner");      // only the registering key may update
 
+  // Writes the new AgentRecord into the lookup table at the same agentId, replacing the old one.
+  // Each new field is marked public with disclose(...).
   agents.insert(disclose(agentId), AgentRecord { // overwrite the record at the same ID
     name: disclose(name),
     description: disclose(description),
@@ -79,14 +135,21 @@ export circuit updateRecord(
     version: disclose(version),
     endpoint: disclose(endpoint),
     price: disclose(price),
+    // Carries over the original ownerHash unchanged so an update can never change who owns the record.
     ownerHash: existing.ownerHash               // the owner never changes on update
   });
 }
 
+// Lets an owner prove they control a given agentId without revealing their secret key or identity.
+// Returns nothing ([]); a transaction that passes these checks is itself the proof.
 // Topic 8 "verifyOwnership", unchanged apart from names: prove you own a record without revealing who you are.
 export circuit verifyOwnership(agentId: Uint<64>): [] {
+  // Checks that a record with this agentId exists in the lookup table, rejecting with "agent not found" if not.
   assert(agents.member(disclose(agentId)), "agent not found");  // the ID must exist
+  // Fetches the stored record for this agentId so we can check its ownerHash.
   const existing = agents.lookup(disclose(agentId));           // read the record
+  // Computes the one-way fingerprint of the caller's private secret key.
   const callerHash = ownerCommitment(localSecretKey());       // hash the caller's key
+  // Checks that the caller's fingerprint matches the stored ownerHash, rejecting with "not the owner" if not.
   assert(callerHash == existing.ownerHash, "not the owner");  // a passing transaction is the proof
 }
